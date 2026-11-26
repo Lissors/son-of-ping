@@ -1,0 +1,34 @@
+{
+  "iface": "wlan0",
+  "mqtt_host": "192.168.1.10",
+  "mqtt_port": 1883,
+  "public_url": "http://192.168.1.20/",
+  "timezone": "Europe/Berlin",
+  "hold_minutes": 3,
+  "phones": [
+    {
+      "name": "Alex Android",
+      "ip": "192.168.1.101",
+      "mac": "02:11:22:33:44:55",
+      "slug": "alex_android"
+    },
+    {
+      "name": "Alex iPhone",
+      "ip": "192.168.1.102",
+      "mac": "02:aa:bb:cc:dd:ee",
+      "slug": "alex_iphone"
+    },
+    {
+      "name": "Sam Phone",
+      "ip": "192.168.1.103",
+      "mac": "02:12:34:56:78:9a",
+      "slug": "sam_phone"
+    },
+    {
+      "name": "Jordan Phone",
+      "ip": "192.168.1.104",
+      "mac": "02:fe:dc:ba:98:76",
+      "slug": "jordan_phone"
+    }
+  ]
+}

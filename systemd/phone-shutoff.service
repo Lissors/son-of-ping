@@ -1,0 +1,12 @@
+[Unit]
+Description=Son-of-Ping shutoff endpoint
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/phone-shutoff.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

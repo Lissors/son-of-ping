@@ -1,0 +1,17 @@
+# Local / secrets — never publish
+_raw/
+devices.json
+*.env
+!*.env.example
+/var/
+__pycache__/
+*.pyc
+.DS_Store
+presence.json
+phone-status.json
+.venv/
+venv/
+docs/screenshots/_demo.html
+
+docs/screenshots/_full.png
+
