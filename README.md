@@ -1,36 +1,37 @@
 # Son-of-Ping
 
-Lokale Handy-Anwesenheit für Home Assistant — per **ARP/MAC** auf einem Raspberry Pi Zero, mit Companion-artigem **24h-Verlauf** und **MQTT Binary-Sensoren**.
+**Home Assistant presence detection** for phones on Wi‑Fi — a local **ARP / MAC** tracker (not just ICMP **ping**), built as a more reliable alternative to **Fritzbox** / router `device_tracker` entities.
 
-Local phone presence for Home Assistant — **ARP/MAC** on a Raspberry Pi Zero, Companion-style **24h history**, and **MQTT binary sensors**.
+Lokale **Anwesenheit** / **Presence** für Home Assistant: Handy-Erkennung per **ARP/MAC** auf einem **Raspberry Pi** Zero, Companion-artiger **24h-Verlauf**, **MQTT** **binary sensors** (`device_class: presence`). Geeignet wenn **iPhone**-Ping ausfällt und die Fritzbox-Anwesenheit flackert.
+
+**Keywords:** home-assistant · homeassistant · presence-detection · wifi-presence · device-tracker · arp · ping · fritzbox · avm · iphone · raspberry-pi · mqtt · binary-sensor · mosquitto · anwesenheit · wlan
 
 ![Son-of-Ping UI](docs/screenshots/sop-ui.png)
 
-![24h Verlauf](docs/screenshots/sop-24h.png)
+![24h Verlauf / presence history](docs/screenshots/sop-24h.png)
 
-> Screenshots und Beispiel-Configs nutzen **Platzhalter** (Namen, IPs, MACs). Keine echten Home-Adressen.
+> Screenshots und Beispiel-Configs nutzen **Platzhalter** (Namen, IPs, MACs). Keine echten Home-Adressen / Secrets.
 
 ---
 
-## Warum / Why
+## Warum / Why (Fritzbox, Ping, iPhone)
 
 ### Deutsch
 
-- Die **Fritzbox-/Router-Anwesenheit** war bei uns unzuverlässig (Sleep, Repeater, verzögerte Updates).
-- **iPhones** antworten oft **nicht** auf ICMP-Ping und auch ungern auf Broadcast-ARP — klassisches Ping-Tracking fällt dadurch aus.
-- Son-of-Ping prüft deshalb die **erwartete MAC** (Broadcast-ARP, Unicast-ARP, Kernel-Neigh) und hält den Status kurz (**HOLD**, Standard 3 Minuten), damit WLAN-Sleep keine Flackerer erzeugt.
-- Die Web-UI zeigt Live-Tabelle + **24-Stunden-Balken** (`da` / `weg`) im Stil der HA Companion History.
-- Parallel publisht der Dienst **MQTT Discovery**-Binary-Sensoren (`device_class: presence`) für Automationen in Home Assistant.
+- Die **Fritzbox-** / Router-**Anwesenheit** (AVM device tracker) war bei uns unzuverlässig (WLAN-Sleep, Repeater, verzögerte Updates).
+- **iPhones** antworten oft **nicht** auf ICMP-**Ping** und auch ungern auf Broadcast-**ARP** — klassisches Ping-Tracking und naive Wi‑Fi-Presence fallen dadurch aus.
+- Son-of-Ping ist **presence detection** über die **erwartete MAC**: Broadcast-ARP, Unicast-ARP, Kernel-Neigh; danach kurzes **HOLD** (Standard 3 Minuten) gegen Sleep-Flackern.
+- Die Web-UI zeigt Live-Tabelle + **24-Stunden-**History-Balken (`da` / `weg`) im Stil der HA Companion / State History.
+- Parallel: **MQTT Discovery** → Home Assistant **binary_sensor** Presence-Entities für Automationen (Heizung, Beleuchtung, …) statt Fritz/Ping-Trackern.
 
 **Tipp:** MAC und IP der Handys in Router/DHCP möglichst **statisch** halten (DHCP-Reservation). Sonst driftet die Zuordnung.
 
 ### English
 
-- Router/Fritzbox presence trackers were unreliable for us (sleep, repeaters, delayed updates).
-- **iPhones** often ignore ICMP ping and are picky about ARP — plain ping trackers fail.
-- Son-of-Ping matches the **expected MAC** (broadcast ARP, unicast ARP, kernel neighbour table) and applies a short **HOLD** (default 3 minutes) to survive Wi‑Fi sleep.
-- The UI shows a live table plus a **24-hour** Companion-style bar (`da` / `weg`).
-- It also publishes **MQTT Discovery** binary sensors for Home Assistant automations.
+- **Fritzbox** / router **presence** trackers were unreliable for us (sleep, repeaters, delayed updates).
+- **iPhones** often ignore ICMP **ping** and are picky about **ARP** — plain ping-based **wifi presence** / device trackers fail.
+- Son-of-Ping does **Home Assistant**-friendly **presence detection** by matching the **expected MAC** (broadcast ARP, unicast ARP, neighbour table) plus a short **HOLD** (default 3 minutes).
+- UI: live table + Companion-style **24h presence history**. Output: **MQTT** **binary sensors** for automations.
 
 **Tip:** Keep phone **MAC/IP as static** as possible (DHCP reservation).
 
@@ -96,10 +97,16 @@ Env-Overrides (optional): `SONOFPING_DEVICES`, `SONOFPING_HTML`, `SONOFPING_JSON
 
 ## Home Assistant
 
+Ersatz für unzuverlässige **Fritzbox**-Anwesenheit und für **Ping**-only **device_tracker** (besonders **iPhone**).
+
 1. Mosquitto-User anlegen (gleich wie in `sonofping-mqtt.env`).
-2. MQTT-Integration — Discovery erzeugt z. B. `binary_sensor.son_of_ping_sop_alex_android`.
+2. MQTT-Integration — Discovery erzeugt Presence-**binary_sensor**-Entities (MQTT Discovery Prefix `homeassistant`).
 3. Optional iframe-Dashboard auf die Pi-UI (`http://<pi-ip>/`).
 4. Automationen auf die SoP-Binary-Sensoren verdrahten statt auf Fritz/Ping-Tracker.
+
+### Stichworte / related terms
+
+`presence` · `anwesenheit` · `wifi presence` · `WLAN` · `ARP` · `MAC address` · `ping` · `ICMP` · `iPhone` · `Android` · `Fritzbox` · `AVM` · `Home Assistant` · `MQTT` · `Mosquitto` · `binary_sensor` · `device_tracker` · `Raspberry Pi` · `Pi Zero`
 
 ---
 
