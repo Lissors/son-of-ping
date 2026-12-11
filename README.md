@@ -20,7 +20,7 @@ Lokale **Anwesenheit** / **Presence** für Home Assistant: Handy-Erkennung per *
 
 - Die **Fritzbox-** / Router-**Anwesenheit** (AVM device tracker) war bei uns unzuverlässig (WLAN-Sleep, Repeater, verzögerte Updates).
 - **iPhones** antworten oft **nicht** auf ICMP-**Ping** und auch ungern auf Broadcast-**ARP** — klassisches Ping-Tracking und naive Wi‑Fi-Presence fallen dadurch aus.
-- Son-of-Ping ist **presence detection** über die **erwartete MAC**: Broadcast-ARP, Unicast-ARP, Kernel-Neigh; danach kurzes **HOLD** (Standard 3 Minuten) gegen Sleep-Flackern.
+- Son-of-Ping ruft die **erwartete MAC** direkt, mehrere Male im Abstand von zwei Sekunden. Bleibt das leer, folgt nach drei Sekunden eine kürzere Salve. Die Fritz-Anmeldung zählt zusätzlich. Ohne frische Antwort bleibt die Anwesenheit **10 Minuten**, danach weg.
 - Die Web-UI zeigt Live-Tabelle + **24-Stunden-**History-Balken (`da` / `weg`) im Stil der HA Companion / State History.
 - Parallel: **MQTT Discovery** → Home Assistant **binary_sensor** Presence-Entities für Automationen (Heizung, Beleuchtung, …) statt Fritz/Ping-Trackern.
 
@@ -30,7 +30,7 @@ Lokale **Anwesenheit** / **Presence** für Home Assistant: Handy-Erkennung per *
 
 - **Fritzbox** / router **presence** trackers were unreliable for us (sleep, repeaters, delayed updates).
 - **iPhones** often ignore ICMP **ping** and are picky about **ARP** — plain ping-based **wifi presence** / device trackers fail.
-- Son-of-Ping does **Home Assistant**-friendly **presence detection** by matching the **expected MAC** (broadcast ARP, unicast ARP, neighbour table) plus a short **HOLD** (default 3 minutes).
+- Son-of-Ping calls the **expected MAC** directly, several times two seconds apart. If that salvo is empty, a shorter one follows after three seconds. A Fritz association counts as well. Without a fresh answer, presence is kept for **10 minutes**, then marked away.
 - UI: live table + Companion-style **24h presence history**. Output: **MQTT** **binary sensors** for automations.
 
 **Tip:** Keep phone **MAC/IP as static** as possible (DHCP reservation).

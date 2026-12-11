@@ -221,7 +221,7 @@ class PresenceFailsafeTests(unittest.TestCase):
 
     def test_windows_match_config(self):
         self.assertEqual(self.phone.HOLD, timedelta(minutes=3))
-        self.assertEqual(self.phone.FAILSAFE, timedelta(minutes=15))
+        self.assertEqual(self.phone.FAILSAFE, timedelta(minutes=10))
         self.assertGreater(self.phone.FAILSAFE, self.phone.HOLD)
 
     def test_fresh_mac_is_home(self):
@@ -315,6 +315,46 @@ class WlanMeshTests(unittest.TestCase):
         self.assertTrue(row["wlan"])
         self.assertFalse(row["ping_ok"])
         self.assertEqual(row["via"], "wlan")
+
+    def test_mac_call_is_a_short_salvo(self):
+        self.assertGreaterEqual(self.phone.SALVO_SHOTS, 4)
+        self.assertGreaterEqual(self.phone.SALVO_GAP_S, 1)
+        self.assertLessEqual(self.phone.SALVO_GAP_S, 3)
+        self.assertGreaterEqual(self.phone.SALVO_TAIL_S, 3)
+        self.assertEqual(self.phone.SALVO_RETRY_PAUSE_S, 3)
+        self.assertLess(self.phone.SALVO_RETRY_SHOTS, self.phone.SALVO_SHOTS)
+
+    def test_known_mac_reply_is_the_whole_arp_result(self):
+        original = self.phone.unicast_arp
+
+        def unicast(ip, mac):
+            self.assertEqual((ip, mac), ("192.168.2.99", "00:08:22:84:13:fd"))
+            return mac
+
+        self.phone.unicast_arp = unicast
+        try:
+            found = self.phone.arp("192.168.2.99", "00:08:22:84:13:fd")
+        finally:
+            self.phone.unicast_arp = original
+        self.assertEqual(found, "00:08:22:84:13:fd")
+
+    def test_a_miss_on_the_known_mac_stays_a_miss(self):
+        original = self.phone.unicast_arp
+        self.phone.unicast_arp = lambda ip, mac: None
+        try:
+            found = self.phone.arp("192.168.2.99", "00:08:22:84:13:fd")
+        finally:
+            self.phone.unicast_arp = original
+        self.assertIsNone(found)
+
+    def test_a_different_mac_does_not_count(self):
+        original = self.phone.unicast_arp
+        self.phone.unicast_arp = lambda ip, mac: "aa:bb:cc:dd:ee:ff"
+        try:
+            found = self.phone.arp("192.168.2.99", "00:08:22:84:13:fd")
+        finally:
+            self.phone.unicast_arp = original
+        self.assertIsNone(found)
 
     def test_failed_fritz_query_does_not_invent_arp(self):
         row = {"ip": "192.168.2.99", "expect": "00:08:22:84:13:fd", "mac": None, "mac_ok": False}

@@ -85,9 +85,14 @@ MQTT_HOST = CFG.get("mqtt_host", "127.0.0.1")
 MQTT_PORT = int(CFG.get("mqtt_port", 1883))
 PUBLIC_URL = CFG.get("public_url", "http://127.0.0.1/")
 TZ = ZoneInfo(CFG.get("timezone", "Europe/Berlin"))
+SALVO_SHOTS = 5
+SALVO_GAP_S = 2.0
+SALVO_TAIL_S = 4.0
+SALVO_RETRY_PAUSE_S = 3.0
+SALVO_RETRY_SHOTS = 3
 HOLD = timedelta(minutes=int(CFG.get("hold_minutes", 3)))
 FAILSAFE = timedelta(
-    minutes=max(int(CFG.get("failsafe_minutes", 15)), int(CFG.get("hold_minutes", 3)))
+    minutes=max(int(CFG.get("failsafe_minutes", 10)), int(CFG.get("hold_minutes", 3)))
 )
 PHONES = tuple(
     (p["name"], p["ip"], p["mac"].lower(), p.get("slug") or p["name"].lower().replace(" ", "_"))
@@ -103,22 +108,6 @@ def ping(ip: str) -> bool:
         text=True,
     )
     return proc.returncode == 0
-
-
-def broadcast_arp(ip: str) -> str | None:
-    proc = subprocess.run(
-        ["arping", "-f", "-c", "2", "-w", "2", "-I", IFACE, ip],
-        capture_output=True,
-        text=True,
-    )
-    text = proc.stdout + "\n" + proc.stderr
-    if "Received 0 response" in text:
-        return None
-    start = text.find("[")
-    end = text.find("]", start + 1)
-    if start < 0 or end < 0:
-        return None
-    return text[start + 1 : end].lower()
 
 
 def mac_bytes(text: str) -> bytes:
@@ -138,7 +127,37 @@ def iface_ip() -> str:
     return out.split()[2].split("/")[0]
 
 
+def read_arp(sock: socket.socket, want: bytes, seconds: float) -> str | None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            packet = sock.recv(2048)
+        except socket.timeout:
+            continue
+        if len(packet) < 42 or packet[12:14] != b"\x08\x06":
+            continue
+        oper = struct.unpack("!H", packet[20:22])[0]
+        if oper == 2 and packet[28:32] == want:
+            return mac_text(packet[22:28])
+    return None
+
+
+def send_salvo(sock: socket.socket, frame: bytes, want: bytes, shots: int) -> str | None:
+    for _ in range(shots):
+        sock.send(frame)
+        found = read_arp(sock, want, SALVO_GAP_S)
+        if found:
+            return found
+    return read_arp(sock, want, SALVO_TAIL_S)
+
+
 def unicast_arp(ip: str, mac: str) -> str | None:
+    """Two salvos to the known MAC.
+
+    Five frames, two seconds apart, then a few seconds of listening. The first
+    frame can wake the phone. If nothing answers, wait three seconds and send a
+    shorter salvo. A reply ends the call at once.
+    """
     src_mac = iface_mac()
     src_ip = iface_ip()
     frame = mac_bytes(mac) + mac_bytes(src_mac) + struct.pack("!H", 0x0806)
@@ -146,43 +165,26 @@ def unicast_arp(ip: str, mac: str) -> str | None:
     frame += mac_bytes(src_mac) + socket.inet_aton(src_ip)
     frame += mac_bytes(mac) + socket.inet_aton(ip)
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+    want = socket.inet_aton(ip)
     try:
         sock.bind((IFACE, 0))
-        sock.settimeout(2.5)
-        for _ in range(3):
-            sock.send(frame)
-        want = socket.inet_aton(ip)
-        while True:
-            packet = sock.recv(2048)
-            if len(packet) < 42 or packet[12:14] != b"\x08\x06":
-                continue
-            oper = struct.unpack("!H", packet[20:22])[0]
-            if oper == 2 and packet[28:32] == want:
-                return mac_text(packet[22:28])
-    except socket.timeout:
-        return None
+        sock.settimeout(0.25)
+        found = send_salvo(sock, frame, want, SALVO_SHOTS)
+        if found:
+            return found
+        found = read_arp(sock, want, SALVO_RETRY_PAUSE_S)
+        if found:
+            return found
+        return send_salvo(sock, frame, want, SALVO_RETRY_SHOTS)
     finally:
         sock.close()
 
 
-def neigh_arp(ip: str, expect: str) -> str | None:
-    proc = subprocess.run(["ip", "neigh", "show", ip], capture_output=True, text=True)
-    text = proc.stdout.lower()
-    if expect not in text:
-        return None
-    if any(state in text for state in ("reachable", "delay", "probe")):
-        return expect
-    return None
-
-
 def arp(ip: str, expect: str) -> str | None:
-    found = broadcast_arp(ip)
-    if found:
-        return found
     found = unicast_arp(ip, expect)
-    if found:
+    if found == expect:
         return found
-    return neigh_arp(ip, expect)
+    return None
 
 
 def probe(name: str, ip: str, expect: str, slug: str) -> dict:
