@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Accepts a confirmed Shutoff POST and powers off the Pi."""
+"""Confirmed /shutoff powers the Pi off. Confirmed /reboot restarts it."""
 
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,20 +8,34 @@ HOST = "127.0.0.1"
 PORT = 8765
 
 
+def command_for(path: str, body: str) -> list[str] | None:
+    """Confirmed shutoff powers off. Confirmed reboot restarts the Pi."""
+    route = path.split("?", 1)[0]
+    if "confirm=ja" not in body:
+        return None
+    if route == "/shutoff":
+        return ["shutdown", "-h", "now"]
+    if route == "/reboot":
+        return ["shutdown", "-r", "now"]
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/shutoff":
-            self.send_error(404)
-            return
         length = int(self.headers.get("Content-Length", "0") or 0)
         body = self.rfile.read(length).decode("utf-8", "replace")
-        if "confirm=ja" not in body:
+        command = command_for(self.path, body)
+        if self.path.split("?", 1)[0] not in ("/shutoff", "/reboot"):
+            self.send_error(404)
+            return
+        if command is None:
             self.send_error(400)
             return
-        page = """<!DOCTYPE html>
+        heading = "Son-of-Ping startet neu." if command[1] == "-r" else "Son-of-Ping fährt herunter."
+        page = f"""<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><title>Son-of-Ping</title></head>
 <body style="font-family:sans-serif;background:#111;color:#eee;margin:3rem">
-<h1>Son-of-Ping fährt herunter.</h1>
+<h1>{heading}</h1>
 </body></html>
 """
         data = page.encode()
@@ -31,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
         self.wfile.flush()
-        subprocess.Popen(["shutdown", "-h", "now"])
+        subprocess.Popen(command)
 
     def do_GET(self):
         self.send_error(405)

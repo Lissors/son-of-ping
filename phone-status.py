@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
 import time
+import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from html import escape
@@ -34,7 +37,9 @@ CONFIG_CANDIDATES = (
 OUT = Path(os.environ.get("SONOFPING_HTML", "/var/www/html/index.html"))
 JSON_OUT = Path(os.environ.get("SONOFPING_JSON", "/var/www/html/presence.json"))
 HIST = Path(os.environ.get("SONOFPING_HIST", "/var/lib/phone-status.json"))
+SEEN = Path(os.environ.get("SONOFPING_SEEN", "/var/lib/phone-status-seen.json"))
 MQTT_ENV = Path(os.environ.get("SONOFPING_MQTT_ENV", "/etc/sonofping-mqtt.env"))
+FRITZ_ENV = Path(os.environ.get("SONOFPING_FRITZ_ENV", "/etc/sonofping-fritz.env"))
 GAP = 90
 MQTT_DISCOVERY_PREFIX = "homeassistant"
 MQTT_STATE_PREFIX = "sonofping/presence"
@@ -55,7 +60,10 @@ MONTHS_DE = (
 
 _mqtt_client = None
 _mqtt_discovered = False
+_stop = False
 last_match: dict[str, datetime] = {}
+last_home: dict[str, bool] = {}
+MQTT_EXPIRE_AFTER = 180
 
 
 def load_config() -> dict:
@@ -78,6 +86,9 @@ MQTT_PORT = int(CFG.get("mqtt_port", 1883))
 PUBLIC_URL = CFG.get("public_url", "http://127.0.0.1/")
 TZ = ZoneInfo(CFG.get("timezone", "Europe/Berlin"))
 HOLD = timedelta(minutes=int(CFG.get("hold_minutes", 3)))
+FAILSAFE = timedelta(
+    minutes=max(int(CFG.get("failsafe_minutes", 15)), int(CFG.get("hold_minutes", 3)))
+)
 PHONES = tuple(
     (p["name"], p["ip"], p["mac"].lower(), p.get("slug") or p["name"].lower().replace(" ", "_"))
     for p in CFG["phones"]
@@ -191,18 +202,121 @@ def probe(name: str, ip: str, expect: str, slug: str) -> dict:
     }
 
 
-def present(row: dict, now: datetime) -> bool:
-    if row["mac_ok"]:
-        last_match[row["ip"]] = now
+def decide_presence(
+    *,
+    mac_ok: bool,
+    seen: datetime | None,
+    now: datetime,
+    blind: bool,
+    was_home: bool,
+    hold: timedelta,
+    failsafe: timedelta,
+) -> tuple[bool, str]:
+    """Uncertain stays home. A fresh MAC is arp. Blind keeps the last state."""
+    if mac_ok and not blind:
+        return True, "arp"
+    if blind:
+        return (True, "blind") if was_home else (False, "weg")
+    if seen is None:
+        return False, "weg"
+    age = now - seen
+    if age <= hold:
+        return True, "hold"
+    if age <= failsafe:
+        return True, "failsafe"
+    return False, "weg"
+
+
+def load_seen() -> None:
+    if not SEEN.exists():
+        return
+    try:
+        data = json.loads(SEEN.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"seen: {exc}", flush=True)
+        return
+    for ip, stamp in (data.get("seen") or {}).items():
+        try:
+            last_match[str(ip)] = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError):
+            continue
+    for ip, home in (data.get("home") or {}).items():
+        last_home[str(ip)] = bool(home)
+
+
+def save_seen() -> None:
+    payload = {
+        "seen": {ip: stamp.isoformat() for ip, stamp in last_match.items()},
+        "home": last_home,
+    }
+    SEEN.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SEEN.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(SEEN)
+
+
+def present(row: dict, now: datetime, blind: bool = False) -> str:
+    ip = row["ip"]
+    if row["mac_ok"] and not blind:
+        last_match[ip] = now
+    here, basis = decide_presence(
+        mac_ok=bool(row["mac_ok"]),
+        seen=last_match.get(ip),
+        now=now,
+        blind=blind,
+        was_home=last_home.get(ip, False),
+        hold=HOLD,
+        failsafe=FAILSAFE,
+    )
+    if row.get("via") == "wlan" and here:
+        basis = "wlan"
+    last_home[ip] = here
+    row["here"] = here
+    row["basis"] = basis
+    return basis
+
+
+def iface_ready() -> bool:
+    oper = Path(f"/sys/class/net/{IFACE}/operstate")
+    try:
+        state = oper.read_text(encoding="utf-8").strip().lower()
+    except OSError:
         return True
-    seen = last_match.get(row["ip"])
-    return bool(seen) and now - seen <= HOLD
+    return state not in {"down", "lowerlayerdown", "notpresent"}
+
+
+def empty_row(name: str, ip: str, expect: str, slug: str) -> dict:
+    return {
+        "name": name,
+        "ip": ip,
+        "expect": expect,
+        "slug": slug,
+        "ping_ok": False,
+        "mac": None,
+        "mac_ok": False,
+        "probe_error": False,
+    }
 
 
 def cell(ok: bool, yes: str, no: str) -> str:
     color = "#4ade80" if ok else "#94a3b8"
     label = yes if ok else no
     return f'<span style="color:{color};font-weight:650">{label}</span>'
+
+
+def presence_cell(row: dict, now: datetime) -> str:
+    basis = row.get("basis", "weg")
+    seen = last_match.get(row["ip"])
+    if basis in ("arp", "hold", "wlan"):
+        label, color = "da", "#4ade80"
+    elif basis == "failsafe" and seen is not None:
+        minutes = max(1, int((now - seen).total_seconds() // 60))
+        label, color = f"Halt {minutes} min", "#fbbf24"
+    elif basis in ("failsafe", "blind"):
+        label, color = "Halt", "#fbbf24"
+    else:
+        label, color = "weg", "#94a3b8"
+    return f'<span style="color:{color};font-weight:650">{escape(label)}</span>'
 
 
 def load_samples() -> list:
@@ -357,7 +471,7 @@ def render(rows: list, samples: list, now: datetime) -> str:
             "<tr>"
             f"<td>{escape(row['name'])}</td>"
             f"<td>{escape(row['ip'])}</td>"
-            f"<td>{cell(row['here'], 'da', 'weg')}</td>"
+            f"<td>{presence_cell(row, now)}</td>"
             f"<td>{cell(bool(row['mac']), 'ja', 'nein')}</td>"
             f"<td>{cell(row['ping_ok'], 'ja', 'nein')}</td>"
             f"<td style='color:{mac_color}'>{escape(mac_text_value)}</td>"
@@ -380,7 +494,10 @@ table {{ border-collapse:collapse; width:100%; max-width:980px; margin-top:1.2re
 th, td {{ text-align:left; padding:0.7rem 0.8rem; border-bottom:1px solid #243044; vertical-align:top; }}
 th {{ color:#94a3b8; font-weight:600; font-size:0.85rem; }}
 form {{ margin:0 0 1.2rem; }}
+.actions {{ display:flex; gap:0.7rem; align-items:center; margin:0 0 1.2rem; }}
+.actions form {{ margin:0; }}
 button {{ background:#7f1d1d; color:#fff; border:0; border-radius:10px; padding:0.7rem 1.2rem; font-size:1rem; }}
+button.reset {{ background:#1e3a5f; }}
 .card {{ max-width:980px; background:#181818; border-radius:12px; padding:0.75rem 0.9rem 0.85rem; margin-bottom:0.7rem; }}
 .histcard {{ padding-top:0.9rem; padding-bottom:0.55rem; }}
 .histrow {{ margin-bottom:0.85rem; }}
@@ -396,11 +513,19 @@ button {{ background:#7f1d1d; color:#fff; border:0; border-radius:10px; padding:
 </style>
 </head>
 <body>
+<div class="actions">
 <form method="post" action="/shutoff" onsubmit="return confirm('Son-of-Ping wirklich ausschalten?');">
 <input type="hidden" name="confirm" value="ja">
 <button type="submit">Shutoff</button>
 </form>
+<form method="post" action="/reboot" onsubmit="return confirm('Son-of-Ping wirklich neu starten?');">
+<input type="hidden" name="confirm" value="ja">
+<button class="reset" type="submit">Neustart</button>
+</form>
+</div>
 <h1>Son-of-Ping</h1>
+<p>Halt: keine frische ARP-Antwort und die Fritzbox sieht das Gerät nicht. Weg erst danach.</p>
+<p>ARP grün heißt auch: die Fritzbox hat das Gerät im WLAN.</p>
 <p id="next">Next refresh in 20</p>
 <script>
 let left = 20;
@@ -433,8 +558,10 @@ def write_presence_json(rows: list, now: datetime) -> dict:
             "mac": row["expect"],
             "home": home,
             "state": "da" if home else "weg",
+            "basis": row.get("basis", "arp" if home else "weg"),
             "arp": bool(row["mac"]),
             "ping": bool(row["ping_ok"]),
+            "wlan": bool(row.get("wlan")),
         }
     payload = {
         "updated": now.isoformat(),
@@ -478,10 +605,31 @@ def mqtt_connect():
     user, password = load_mqtt_auth()
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="son-of-ping")
     client.username_pw_set(user, password)
+    attach_mqtt_will(client)
     client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     client.loop_start()
     _mqtt_client = client
     return client
+
+
+def attach_mqtt_will(client) -> None:
+    client.will_set(f"{MQTT_STATE_PREFIX}/status", "offline", qos=1, retain=True)
+
+
+def discovery_payload(name: str, slug: str, device: dict) -> dict:
+    return {
+        "name": f"SoP {name}",
+        "unique_id": f"sop_presence_{slug}",
+        "state_topic": f"{MQTT_STATE_PREFIX}/{slug}",
+        "payload_on": "da",
+        "payload_off": "weg",
+        "device_class": "presence",
+        "availability_topic": f"{MQTT_STATE_PREFIX}/status",
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "expire_after": MQTT_EXPIRE_AFTER,
+        "device": device,
+    }
 
 
 def mqtt_publish_discovery(client) -> None:
@@ -497,19 +645,7 @@ def mqtt_publish_discovery(client) -> None:
     }
     for name, ip, _mac, slug in PHONES:
         topic = f"{MQTT_DISCOVERY_PREFIX}/binary_sensor/sop_{slug}/config"
-        payload = {
-            "name": f"SoP {name}",
-            "unique_id": f"sop_presence_{slug}",
-            "state_topic": f"{MQTT_STATE_PREFIX}/{slug}",
-            "payload_on": "da",
-            "payload_off": "weg",
-            "device_class": "presence",
-            "availability_topic": f"{MQTT_STATE_PREFIX}/status",
-            "payload_available": "online",
-            "payload_not_available": "offline",
-            "device": device,
-        }
-        client.publish(topic, json.dumps(payload), retain=True)
+        client.publish(topic, json.dumps(discovery_payload(name, slug, device)), retain=True)
     client.publish(f"{MQTT_STATE_PREFIX}/status", "online", retain=True)
     _mqtt_discovered = True
 
@@ -527,12 +663,138 @@ def mqtt_publish_states(phones: dict) -> None:
         print(f"mqtt: {exc}", flush=True)
 
 
+def load_fritz_auth() -> dict | None:
+    if not FRITZ_ENV.exists():
+        return None
+    values: dict[str, str] = {}
+    for line in FRITZ_ENV.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    password = values.get("FRITZ_PASSWORD", "")
+    if not password:
+        return None
+    return {
+        "host": values.get("FRITZ_HOST", "192.168.2.1"),
+        "port": int(values.get("FRITZ_PORT", "49000")),
+        "user": values.get("FRITZ_USER", ""),
+        "password": password,
+    }
+
+
+def connected_wlan_macs(topo: dict) -> set[str]:
+    """MACs whose Fritz mesh link is a live WLAN connection."""
+    found: set[str] = set()
+    for node in topo.get("nodes") or []:
+        macs = []
+        device_mac = str(node.get("device_mac_address") or "").lower()
+        if device_mac:
+            macs.append(device_mac)
+        linked = False
+        for iface in node.get("node_interfaces") or []:
+            iface_mac = str(iface.get("mac_address") or "").lower()
+            if iface_mac:
+                macs.append(iface_mac)
+            for link in iface.get("node_links") or []:
+                state = str(link.get("state", "")).upper()
+                kind = str(link.get("type", "")).upper()
+                if state == "CONNECTED" and kind == "WLAN":
+                    linked = True
+        if linked:
+            found.update(macs)
+    return found
+
+
+def fetch_mesh(auth: dict) -> dict:
+    base = f"http://{auth['host']}:{auth['port']}"
+    password_mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    password_mgr.add_password(None, base, auth["user"], auth["password"])
+    opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(password_mgr))
+    soap = """<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:X_AVM-DE_GetMeshListPath xmlns:u="urn:dslforum-org:service:Hosts:1"></u:X_AVM-DE_GetMeshListPath>
+  </s:Body>
+</s:Envelope>
+"""
+    req = urllib.request.Request(
+        base + "/upnp/control/hosts",
+        data=soap.encode("utf-8"),
+        headers={
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SoapAction": "urn:dslforum-org:service:Hosts:1#X_AVM-DE_GetMeshListPath",
+        },
+        method="POST",
+    )
+    with opener.open(req, timeout=8) as resp:
+        root = ET.fromstring(resp.read())
+    mesh_path = ""
+    for elem in root.iter():
+        if elem.tag.endswith("MeshListPath") and elem.text:
+            mesh_path = elem.text.strip()
+            break
+    if not mesh_path:
+        raise RuntimeError("mesh path missing")
+    with opener.open(base + mesh_path, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fritz_wlan_macs() -> set[str] | None:
+    auth = load_fritz_auth()
+    if auth is None:
+        return None
+    try:
+        return connected_wlan_macs(fetch_mesh(auth))
+    except Exception as exc:
+        print(f"fritz: {exc.__class__.__name__}", flush=True)
+        return None
+
+
+def apply_wlan(rows: list, connected: set[str] | None) -> None:
+    known = connected or set()
+    for row in rows:
+        seen = row["expect"] in known
+        row["wlan"] = seen
+        if not seen or row["mac_ok"]:
+            continue
+        row["mac"] = row["expect"]
+        row["mac_ok"] = True
+        row["via"] = "wlan"
+
+
+def safe_probe(item: tuple) -> dict:
+    try:
+        row = probe(*item)
+    except Exception as exc:
+        print(f"probe {item[1]}: {exc}", flush=True)
+        row = empty_row(*item)
+        row["probe_error"] = True
+        return row
+    row["probe_error"] = False
+    return row
+
+
 def once() -> None:
     now = datetime.now(TZ)
-    with ThreadPoolExecutor(max_workers=max(1, len(PHONES))) as pool:
-        rows = list(pool.map(lambda item: probe(*item), PHONES))
+    if iface_ready():
+        with ThreadPoolExecutor(max_workers=max(2, len(PHONES) + 1)) as pool:
+            mesh_fut = pool.submit(fritz_wlan_macs)
+            rows = list(pool.map(safe_probe, PHONES))
+            connected = mesh_fut.result()
+        apply_wlan(rows, connected)
+        blind_iface = False
+    else:
+        print(f"iface {IFACE} down: keep last presence", flush=True)
+        rows = [empty_row(*item) for item in PHONES]
+        blind_iface = True
     for row in rows:
-        row["here"] = present(row, now)
+        present(row, now, blind=blind_iface or bool(row.get("probe_error")))
+    try:
+        save_seen()
+    except OSError as exc:
+        print(f"seen: {exc}", flush=True)
     samples = record(rows, now)
     html = render(rows, samples, now)
     OUT.parent.mkdir(parents=True, exist_ok=True)
@@ -543,14 +805,38 @@ def once() -> None:
     mqtt_publish_states(phones)
 
 
+def request_stop(signum, _frame) -> None:
+    global _stop
+    _stop = True
+    print(f"stop: signal {signum}", flush=True)
+
+
+def mqtt_publish_offline() -> None:
+    client = _mqtt_client
+    if client is None:
+        return
+    try:
+        client.publish(f"{MQTT_STATE_PREFIX}/status", "offline", qos=1, retain=True)
+        time.sleep(0.5)
+    except Exception as exc:
+        print(f"mqtt offline: {exc}", flush=True)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
     print(f"config: {CFG.get('_config_path')}", flush=True)
-    while True:
+    load_seen()
+    while not _stop:
         try:
             once()
         except Exception as exc:
             print(exc, flush=True)
-        time.sleep(20)
+        for _ in range(20):
+            if _stop:
+                break
+            time.sleep(1)
+    mqtt_publish_offline()
 
 
 if __name__ == "__main__":
